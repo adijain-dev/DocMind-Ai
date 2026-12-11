@@ -1,12 +1,13 @@
+"""Root launcher for DocMind AI."""
+
 import os
 import sys
 import uvicorn
 
-# Add 'api' directory to sys.path
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-api_dir = os.path.join(BASE_DIR, "api")
-if api_dir not in sys.path:
-    sys.path.insert(0, api_dir)
+API_DIR = os.path.join(BASE_DIR, "api")
+if API_DIR not in sys.path:
+    sys.path.insert(0, API_DIR)
 
 if __name__ == "__main__":
     print("=" * 60)
@@ -14,4 +15,11 @@ if __name__ == "__main__":
     print("  🌐 Dashboard: http://localhost:8000")
     print("  📚 API Docs:  http://localhost:8000/docs")
     print("=" * 60)
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "api.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        app_dir=BASE_DIR,
+        reload_excludes=["api/data/*", "data/*", "*.sqlite3", "*.bin"],
+    )

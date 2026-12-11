@@ -1,11 +1,18 @@
-import httpx
+"""Live HTTP API tester route."""
+
 import json
 import time
+from typing import Any, Dict, Optional
+
+import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from typing import Optional, Dict, Any
 
 router = APIRouter()
+
+SUPPORTED_HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+MIN_TIMEOUT_SECONDS = 1
+MAX_TIMEOUT_SECONDS = 60
 
 
 class TestAPIRequest(BaseModel):
@@ -26,17 +33,18 @@ class TestAPIResponse(BaseModel):
 
 @router.post("/test", response_model=TestAPIResponse)
 async def test_api_endpoint(request: TestAPIRequest):
-    """
-    🧪 API Tester — Sends real HTTP requests to endpoints and returns latency, headers, and body.
-    """
+    """Execute an HTTP request against a target endpoint and return timing and response details."""
     method = request.method.upper()
-    if method not in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]:
+    if method not in SUPPORTED_HTTP_METHODS:
         raise HTTPException(status_code=400, detail=f"Method '{method}' is not supported")
 
-    if not request.url.startswith(("http://", "https://")):
+    target_url = request.url.strip()
+    if not target_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
 
-    # Body parsing: support JSON (dict or list) and plain text
+    raw_timeout = 10 if request.timeout is None else request.timeout
+    timeout_seconds = max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, raw_timeout))
+
     parsed_json = None
     raw_content = None
 
@@ -54,12 +62,12 @@ async def test_api_endpoint(request: TestAPIRequest):
         start_time = time.monotonic()
 
         async with httpx.AsyncClient(
-            timeout=request.timeout,
-            follow_redirects=True
+            timeout=timeout_seconds,
+            follow_redirects=True,
         ) as client:
             response = await client.request(
                 method=method,
-                url=request.url,
+                url=target_url,
                 headers=request.headers or {},
                 json=parsed_json,
                 content=raw_content,
@@ -67,29 +75,32 @@ async def test_api_endpoint(request: TestAPIRequest):
 
         elapsed_ms = (time.monotonic() - start_time) * 1000
 
-        # Try parsing response as JSON, fallback to text
         try:
-            body = response.json()
+            response_body = response.json()
         except Exception:
-            body = response.text
+            response_body = response.text
 
         return TestAPIResponse(
             status_code=response.status_code,
             response_time_ms=round(elapsed_ms, 2),
             headers=dict(response.headers),
-            body=body,
-            success=response.is_success
+            body=response_body,
+            success=response.is_success,
         )
 
+    except httpx.InvalidURL as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid URL: {str(exc)}")
     except httpx.TimeoutException:
         raise HTTPException(
             status_code=408,
-            detail=f"Request timed out after {request.timeout}s"
+            detail=f"Request timed out after {timeout_seconds}s",
         )
     except httpx.ConnectError:
         raise HTTPException(
             status_code=503,
-            detail="Failed to connect to the target server. Please check the URL."
+            detail="Failed to connect to the target server. Please check the URL.",
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Request failed: {str(e)}")
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=502, detail=f"Request error: {str(exc)}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Request failed: {str(exc)}")

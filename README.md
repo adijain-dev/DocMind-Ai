@@ -37,9 +37,7 @@
 │   │   ├── chroma_db/           # Persistent ChromaDB vector collections & SQLite index
 │   │   └── uploads/             # Uploaded documentation files (.yaml, .json, .pdf, .md)
 │   ├── frontend/
-│   │   ├── index.html           # Main dashboard web interface
-│   │   ├── app.js               # Legacy frontend script
-│   │   └── style.css            # Legacy stylesheet
+│   │   └── index.html           # Main dashboard web interface
 │   ├── routes/
 │   │   ├── chat.py              # Chat Q&A, SSE streaming, API comparison, and PDF export
 │   │   ├── generate.py          # SDK code generation & README generation

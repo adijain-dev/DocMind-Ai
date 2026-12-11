@@ -1,159 +1,160 @@
-import fitz  # This is PyMuPDF - for reading PDFs
-import yaml  # For reading YAML Swagger files
-import json  # For reading JSON Swagger files
+"""Parsers for PDF, Markdown/Text, and OpenAPI/Swagger documentation files."""
+
+import json
 import os
+import fitz
+import yaml
+
+try:
+    from ..config import CHUNK_OVERLAP, MAX_CHUNK_SIZE
+except ImportError:
+    from config import CHUNK_OVERLAP, MAX_CHUNK_SIZE
+
+MIN_CHUNK_LENGTH = 50
+MAX_ENDPOINT_CHUNK_LENGTH = 2000
+HTTP_METHODS = ("get", "post", "put", "delete", "patch", "options", "head")
 
 
-def split_text_into_chunks(text, chunk_size=800, overlap=100):
-    """
-    Takes a long text and splits it into smaller pieces.
-    We overlap chunks so that important sentences at boundaries aren't cut off.
+def split_text_into_chunks(
+    text: str,
+    chunk_size: int = MAX_CHUNK_SIZE,
+    overlap: int = CHUNK_OVERLAP,
+) -> list[str]:
+    """Split long text into overlapping character chunks."""
+    stripped = text.strip()
+    if not stripped:
+        return []
 
-    Example: chunk_size=800 means each chunk is ~800 characters
-    overlap=100 means consecutive chunks share 100 characters
-    """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    step = max(1, chunk_size - max(0, overlap))
     chunks = []
     start = 0
 
     while start < len(text):
-        end = start + chunk_size
-        chunk = text[start:end]
+        chunk = text[start : start + chunk_size].strip()
+        if len(chunk) > MIN_CHUNK_LENGTH:
+            chunks.append(chunk)
+        if start + chunk_size >= len(text):
+            break
+        start += step
 
-        # Only keep chunks that have meaningful content (more than 50 characters)
-        if len(chunk.strip()) > 50:
-            chunks.append(chunk.strip())
-
-        # Move forward but go back by overlap amount to get shared context
-        start = end - overlap
+    if not chunks:
+        return [stripped]
 
     return chunks
 
 
-def parse_pdf(file_path):
-    """
-    Open a PDF file and extract all text from every page.
-    Then split into chunks for storage.
-    """
-    pdf_document = fitz.open(file_path)
-    all_text = ""
-
-    for page_number in range(len(pdf_document)):
-        page = pdf_document[page_number]
-        page_text = page.get_text()
-        all_text += page_text + "\n"
-
-    pdf_document.close()
-    return split_text_into_chunks(all_text)
+def parse_pdf(file_path: str) -> list[str]:
+    """Extract text from all pages of a PDF file and split into chunks."""
+    pages_text = []
+    with fitz.open(file_path) as pdf_document:
+        for page in pdf_document:
+            pages_text.append(page.get_text())
+    return split_text_into_chunks("\n".join(pages_text))
 
 
-def parse_markdown(file_path):
-    """
-    Read a Markdown (.md) or plain text (.txt) file.
-    Just read the raw text and split into chunks.
-    """
-    with open(file_path, "r", encoding="utf-8", errors="replace") as file:
-        text = file.read()
-
-    return split_text_into_chunks(text)
+def parse_markdown(file_path: str) -> list[str]:
+    """Read a Markdown or plain text file and split into chunks."""
+    with open(file_path, "r", encoding="utf-8", errors="replace") as doc_file:
+        content = doc_file.read()
+    return split_text_into_chunks(content)
 
 
-def parse_swagger(file_path):
-    """
-    Read a Swagger / OpenAPI file (YAML or JSON format).
-    Extract each endpoint as a separate chunk with full details.
-    Supports both OpenAPI 3.x and Swagger 2.0.
-    """
-    with open(file_path, "r", encoding="utf-8", errors="replace") as file:
-        raw_content = file.read()
+def _extract_base_url(api_spec: dict) -> str:
+    """Extract base URL from either OpenAPI 3.x (`servers`) or Swagger 2.0 (`host`)."""
+    servers = api_spec.get("servers")
+    if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+        return servers[0].get("url", "Not specified")
 
-    # Try to parse as JSON first, then as YAML
+    if "host" in api_spec:
+        schemes = api_spec.get("schemes") or ["https"]
+        scheme = schemes[0] if isinstance(schemes, list) and schemes else "https"
+        base_path = api_spec.get("basePath", "")
+        return f"{scheme}://{api_spec['host']}{base_path}"
+
+    return "Not specified"
+
+
+def parse_swagger(file_path: str) -> list[str]:
+    """Parse an OpenAPI/Swagger YAML or JSON spec into per-endpoint chunks."""
+    with open(file_path, "r", encoding="utf-8", errors="replace") as spec_file:
+        raw_content = spec_file.read()
+
+    api_spec = None
     try:
-        api_data = json.loads(raw_content)
-    except Exception:
+        api_spec = json.loads(raw_content)
+    except json.JSONDecodeError:
         try:
-            api_data = yaml.safe_load(raw_content)
-        except Exception:
-            api_data = None
+            api_spec = yaml.safe_load(raw_content)
+        except yaml.YAMLError:
+            api_spec = None
 
-    if not isinstance(api_data, dict):
+    if not isinstance(api_spec, dict):
         return []
 
     chunks = []
+    api_info = api_spec.get("info") if isinstance(api_spec.get("info"), dict) else {}
+    overview_chunk = "\n".join([
+        f"API Title: {api_info.get('title', 'Unknown')}",
+        f"Description: {api_info.get('description', 'No description')}",
+        f"Version: {api_info.get('version', 'Unknown')}",
+        f"Base URL: {_extract_base_url(api_spec)}",
+    ])
+    chunks.append(overview_chunk)
 
-    # Extract Base URL (OpenAPI 3 vs Swagger 2.0)
-    base_url = "Not specified"
-    servers = api_data.get("servers")
-    if isinstance(servers, list) and len(servers) > 0 and isinstance(servers[0], dict):
-        base_url = servers[0].get("url", "Not specified")
-    elif "host" in api_data:
-        schemes = api_data.get("schemes", ["https"])
-        scheme = schemes[0] if schemes else "https"
-        base_url = f"{scheme}://{api_data.get('host')}{api_data.get('basePath', '')}"
+    all_paths = api_spec.get("paths")
+    if not isinstance(all_paths, dict):
+        return chunks
 
-    # Add basic API info as first chunk
-    api_info = api_data.get("info", {}) if isinstance(api_data.get("info"), dict) else {}
-    basic_info = f"""
-API Title: {api_info.get('title', 'Unknown')}
-Description: {api_info.get('description', 'No description')}
-Version: {api_info.get('version', 'Unknown')}
-Base URL: {base_url}
-    """.strip()
-    chunks.append(basic_info)
+    for endpoint_path, path_methods in all_paths.items():
+        if not isinstance(path_methods, dict):
+            continue
 
-    # Add each endpoint as a separate chunk
-    all_paths = api_data.get("paths", {})
-    if isinstance(all_paths, dict):
-        for endpoint_path, methods_info in all_paths.items():
-            if not isinstance(methods_info, dict):
+        for http_method, details in path_methods.items():
+            if http_method.lower() not in HTTP_METHODS or not isinstance(details, dict):
                 continue
 
-            for http_method, endpoint_details in methods_info.items():
-                # Only process actual HTTP methods (skip 'parameters', 'summary', etc.)
-                if http_method.lower() not in ["get", "post", "put", "delete", "patch", "options", "head"]:
-                    continue
+            tags = details.get("tags", [])
+            tags_text = ", ".join(str(tag) for tag in tags) if isinstance(tags, list) else str(tags)
 
-                if not isinstance(endpoint_details, dict):
-                    continue
+            parameters = details.get("parameters", [])
+            request_body = details.get("requestBody", {})
+            responses = details.get("responses", {})
+            response_codes = list(responses.keys()) if isinstance(responses, dict) else []
 
-                # Build a human-readable description of this endpoint
-                tags = endpoint_details.get('tags', [])
-                tags_str = ', '.join(tags) if isinstance(tags, list) else str(tags)
-                
-                params = endpoint_details.get('parameters', [])
-                req_body = endpoint_details.get('requestBody', {})
-                responses = endpoint_details.get('responses', {})
-                resp_keys = list(responses.keys()) if isinstance(responses, dict) else []
+            endpoint_text = "\n".join([
+                f"Endpoint: {http_method.upper()} {endpoint_path}",
+                f"Summary: {details.get('summary', 'No summary')}",
+                f"Description: {details.get('description', 'No description')}",
+                f"Tags: {tags_text}",
+                f"Parameters: {json.dumps(parameters, indent=2) if isinstance(parameters, (list, dict)) else str(parameters)}",
+                f"Request Body: {json.dumps(request_body, indent=2) if isinstance(request_body, dict) else str(request_body)}",
+                f"Responses: {json.dumps(response_codes, indent=2)}",
+            ])
 
-                endpoint_chunk = f"""
-Endpoint: {http_method.upper()} {endpoint_path}
-Summary: {endpoint_details.get('summary', 'No summary')}
-Description: {endpoint_details.get('description', 'No description')}
-Tags: {tags_str}
-Parameters: {json.dumps(params, indent=2) if isinstance(params, (list, dict)) else str(params)}
-Request Body: {json.dumps(req_body, indent=2) if isinstance(req_body, dict) else str(req_body)}
-Responses: {json.dumps(resp_keys, indent=2)}
-                """.strip()
-
-                chunks.append(endpoint_chunk)
+            if len(endpoint_text) > MAX_ENDPOINT_CHUNK_LENGTH:
+                chunks.extend(
+                    split_text_into_chunks(endpoint_text, chunk_size=1500, overlap=150)
+                )
+            else:
+                chunks.append(endpoint_text)
 
     return chunks
 
 
-def parse_document(file_path):
-    """
-    Main function - detect file type and call the right parser.
-    Returns a list of text chunks ready to be stored.
-    """
-    file_extension = os.path.splitext(file_path)[1].lower()
+def parse_document(file_path: str) -> list[str]:
+    """Detect document type by extension and return parsed text chunks."""
+    extension = os.path.splitext(file_path)[1].lower()
 
-    if file_extension == ".pdf":
+    if extension == ".pdf":
         return parse_pdf(file_path)
-
-    elif file_extension in [".md", ".markdown", ".txt"]:
+    if extension in (".md", ".markdown", ".txt"):
         return parse_markdown(file_path)
-
-    elif file_extension in [".yaml", ".yml", ".json"]:
+    if extension in (".yaml", ".yml", ".json"):
         return parse_swagger(file_path)
 
-    else:
-        raise ValueError(f"File type '{file_extension}' is not supported. Use PDF, YAML, JSON, or Markdown.")
+    raise ValueError(
+        f"File type '{extension}' is not supported. Use PDF, YAML, JSON, or Markdown."
+    )
